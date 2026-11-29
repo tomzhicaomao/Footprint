@@ -126,6 +126,23 @@ class FootprintRepository(
                 return trackPointDao.getPointsBySessionId(sessionId)
         }
 
+        suspend fun deleteSessionTrackPoints(sessionId: Long) {
+                if (sessionId > 0L) {
+                        trackPointDao.deleteBySessionId(sessionId)
+                }
+        }
+
+        suspend fun replaceSessionTrackPoints(
+                sessionId: Long,
+                cleanedPoints: List<com.footprint.data.local.TrackPointEntity>
+        ) {
+                if (sessionId <= 0L) return
+                trackPointDao.deleteBySessionId(sessionId)
+                if (cleanedPoints.isNotEmpty()) {
+                        trackPointDao.insertAll(cleanedPoints.map { it.copy(id = 0) })
+                }
+        }
+
         /** Get all de-duplicated location points for fog exploration mask */
         suspend fun getAllDistinctLocations(): List<com.footprint.data.local.TrackPointEntity> {
                 return trackPointDao.getAllDistinctLocations()

@@ -188,6 +188,10 @@ class PreferenceManager(context: Context) {
         get() = prefs.getBoolean("ebike_keep_screen_on", true)
         set(value) = prefs.edit().putBoolean("ebike_keep_screen_on", value).apply()
 
+    var ebikePureRideFilterEnabled: Boolean
+        get() = prefs.getBoolean("ebike_pure_ride_filter_enabled", true)
+        set(value) = prefs.edit().putBoolean("ebike_pure_ride_filter_enabled", value).apply()
+
     var defaultTrackingTransport: String
         get() = prefs.getString("default_tracking_transport", "EBIKE") ?: "EBIKE"
         set(value) = prefs.edit().putString("default_tracking_transport", value).apply()

@@ -20,8 +20,8 @@ import 'easter_egg.dart';
 import 'ebike_ride_widgets.dart';
 import 'package:flutter/foundation.dart';
 
-const String kAppVersionName = '4.0.2';
-const int kAppBuildNumber = 64;
+const String kAppVersionName = '4.1.0';
+const int kAppBuildNumber = 65;
 const String kAppVersionLabel = 'Footprint v$kAppVersionName (Build $kAppBuildNumber)';
 
 const Color kAtelierCanvas = Color(0xFFF4EFE7);
@@ -1823,6 +1823,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         'sinceChargeKm': updated.sinceChargeKm,
         'autoPauseEnabled': updated.autoPauseEnabled,
         'keepScreenOn': updated.keepScreenOn,
+        'pureRideFilterEnabled': updated.pureRideFilterEnabled,
         'bluetoothAutoTrackEnabled': updated.bluetoothAutoTrackEnabled,
         'bluetoothAutoStopEnabled': updated.bluetoothAutoStopEnabled,
         'bluetoothDeviceAddress': updated.bluetoothDeviceAddress,

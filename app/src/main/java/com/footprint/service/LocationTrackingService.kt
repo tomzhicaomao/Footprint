@@ -5,6 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -19,6 +23,8 @@ import com.amap.api.location.AMapLocationListener
 import com.footprint.data.model.Mood
 import com.footprint.data.model.TransportType
 import com.footprint.utils.PreferenceManager
+import com.footprint.utils.RideTrackCleaner
+import java.util.ArrayDeque
 import java.util.Calendar
 import kotlin.math.abs
 import kotlin.math.max
@@ -28,10 +34,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class LocationTrackingService : Service(), AMapLocationListener {
+class LocationTrackingService : Service(), AMapLocationListener, SensorEventListener {
 
     private var locationClient: AMapLocationClient? = null
     private var locationOption: AMapLocationClientOption? = null
+    private var sensorManager: SensorManager? = null
+    private var stepDetectorRegistered: Boolean = false
+    private val recentStepTimestamps = ArrayDeque<Long>()
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var repository: com.footprint.data.repository.FootprintRepository
     private lateinit var preferenceManager: PreferenceManager
@@ -44,6 +54,14 @@ class LocationTrackingService : Service(), AMapLocationListener {
     private var _lowBatteryVoiceAlerted: Boolean = false
     private val trackingPathBuffer = mutableListOf<AMapLocation>()
     private val pendingTrackPoints = mutableListOf<AMapLocation>()
+
+    // True-riding standby confirmation & walking/shopping rejection state
+    private var _isStandbyConfirming: Boolean = false
+    private var _standbyStartedElapsedMs: Long = 0L
+    private var _highSpeedSinceElapsedMs: Long = 0L
+    private val standbyBuffer = mutableListOf<AMapLocation>()
+    private var _nonRidingSinceElapsedMs: Long = 0L
+    private var _lastRidingLocation: AMapLocation? = null
 
     // Rate limiting & telemetry helpers
     private var _lastSaveTime: Long = 0
@@ -76,6 +94,18 @@ class LocationTrackingService : Service(), AMapLocationListener {
         const val EXTRA_DISCARD_SESSION = "extra_discard_session"
         const val EXTRA_AUTO_TRIGGERED = "extra_auto_triggered"
         private const val BT_DISCONNECT_GRACE_MS = 20000L
+
+        // True-riding state machine thresholds (separating e-bike riding from walking/shopping/dining)
+        private const val STEP_WINDOW_MS = 10_000L
+        private const val WALKING_STEPS_IN_WINDOW = 6
+        private const val STANDBY_TIMEOUT_MS = 90_000L
+        private const val STANDBY_BUFFER_WINDOW_MS = 25_000L
+        private const val RIDE_CONFIRM_SPEED_MS = 2.5f // 9.0 km/h
+        private const val RIDE_CONFIRM_HOLD_MS = 4_000L
+        private const val RIDE_CONFIRM_NET_DISP_M = 60.0f
+        private const val WALK_INTERCEPT_MAX_SPEED_MS = 2.0f // 7.2 km/h
+        private const val NON_RIDING_AUTO_STOP_MS = 150_000L // 2.5 min shopping/dining -> auto stop even if BT stays connected
+        private const val WALK_AWAY_AUTO_STOP_DIST_M = 45.0f
 
         // Thresholds tuned for e-bike / urban riding accuracy
         private const val MAX_SPEED_EBIKE_MS = 22.0f // ~79 km/h ceiling rejects GPS teleports
@@ -363,6 +393,13 @@ class LocationTrackingService : Service(), AMapLocationListener {
                 _kalmanTimestampMs = 0L
                 _autoPauseAnchorLocation = null
                 _lowSpeedSinceElapsedMs = 0L
+                _isStandbyConfirming = autoTriggered && isPureRideFilterActive()
+                _standbyStartedElapsedMs = SystemClock.elapsedRealtime()
+                _highSpeedSinceElapsedMs = 0L
+                standbyBuffer.clear()
+                _nonRidingSinceElapsedMs = 0L
+                _lastRidingLocation = null
+                synchronized(recentStepTimestamps) { recentStepTimestamps.clear() }
                 _sessionStartTime = System.currentTimeMillis()
                 _lastResumeTime = _sessionStartTime
                 _accumulatedDurationMs = 0
@@ -391,20 +428,23 @@ class LocationTrackingService : Service(), AMapLocationListener {
 
                 resumeTrackingFlow()
                 startBleWatchdogIfNeeded()
+                startStepDetectorIfPermitted()
                 val label = getTransportDisplayLabel()
-                if (autoTriggered) {
-                    val btName = preferenceManager.bluetoothDeviceName.ifBlank { "爱车蓝牙" }
-                    val prefix =
-                            if (preferenceManager.bluetoothDeviceMode.equals("BLE", ignoreCase = true)) {
-                                "检测到附近${btName}"
-                            } else {
-                                "已连接${btName}"
-                            }
-                    speakIfEnabled("${prefix}，自动开始记录${label}骑行", flush = true)
-                } else {
-                    speakIfEnabled("开始记录${label}骑行，祝您一路平安", flush = true)
+                if (!_isStandbyConfirming) {
+                    if (autoTriggered) {
+                        val btName = preferenceManager.bluetoothDeviceName.ifBlank { "爱车蓝牙" }
+                        val prefix =
+                                if (preferenceManager.bluetoothDeviceMode.equals("BLE", ignoreCase = true)) {
+                                    "检测到附近${btName}"
+                                } else {
+                                    "已连接${btName}"
+                                }
+                        speakIfEnabled("${prefix}，自动开始记录${label}骑行", flush = true)
+                    } else {
+                        speakIfEnabled("开始记录${label}骑行，祝您一路平安", flush = true)
+                    }
                 }
-                Log.d("FootprintLoc", "定位服务已启动, mode=$validTransport, auto=$autoTriggered, Session start: $_sessionStartTime")
+                Log.d("FootprintLoc", "定位服务已启动, mode=$validTransport, auto=$autoTriggered, standby=$_isStandbyConfirming, Session start: $_sessionStartTime")
             }
             ACTION_RESTORE_TRACKING -> {
                 restoreTrackingStateFromPrefs()
@@ -412,8 +452,10 @@ class LocationTrackingService : Service(), AMapLocationListener {
                     val interval = preferenceManager.voiceAnnounceIntervalKm.toDouble().coerceAtLeast(0.5)
                     val currentKm = _totalDistanceTraveled.value / 1000.0
                     _nextVoiceMilestoneKm = (kotlin.math.floor(currentKm / interval) + 1.0) * interval
+                    _isStandbyConfirming = false
                     resumeTrackingFlow()
                     startBleWatchdogIfNeeded()
+                    startStepDetectorIfPermitted()
                     Log.d("FootprintLoc", "定位服务已按持久化状态恢复")
                 } else {
                     stopSelf()
@@ -523,9 +565,14 @@ class LocationTrackingService : Service(), AMapLocationListener {
         _btAutoStopJob?.cancel()
         _btAutoStopJob = null
         stopBleWatchdog()
+        stopStepDetector()
         if (autoStoppedByBt) {
             BleProximityManager.markAutoStoppedNow()
         }
+
+        val wasStandbyOnly = _isStandbyConfirming
+        _isStandbyConfirming = false
+        standbyBuffer.clear()
 
         val finalDurationMs = totalDurationMs
         val finalDistanceMeters = _totalDistanceTraveled.value.toDouble()
@@ -553,37 +600,37 @@ class LocationTrackingService : Service(), AMapLocationListener {
         serviceScope.launch {
             withContext(NonCancellable) {
                 var spokeSummary = false
-                val shouldDiscardTrivialAuto = autoStoppedByBt && finalDistanceMeters < 30.0
+                val shouldDiscardTrivialAuto = wasStandbyOnly || (autoStoppedByBt && finalDistanceMeters < 30.0)
                 if (!discard && !shouldDiscardTrivialAuto) {
                     flushPendingTrackPointsSync()
-                    saveTrackingSessionAsFootprint(
+                    val savedKm = saveTrackingSessionAsFootprint(
                             durationMs = finalDurationMs,
                             trackedDistanceMeters = finalDistanceMeters,
                             maxSpeedKmh = finalMaxSpeedKmh,
                             transportName = finalTransport,
                             startAddress = finalStartAddr
                     )
-                    val km = finalDistanceMeters / 1000.0
-                    if (preferenceManager.voiceAnnounceEnabled && km >= 0.05) {
+                    if (savedKm != null && preferenceManager.voiceAnnounceEnabled && savedKm >= 0.05) {
                         val msg =
                                 if (autoStoppedByBt) {
                                     if (isBleMode) {
-                                        "已离开爱车，本次骑行${"%.1f".format(km)}公里，轨迹已自动保存"
+                                        "骑行已自动结束，本次有效骑行${"%.1f".format(savedKm)}公里，轨迹已保存"
                                     } else {
-                                        "蓝牙已断开，本次骑行${"%.1f".format(km)}公里，轨迹已自动保存"
+                                        "蓝牙已断开，本次有效骑行${"%.1f".format(savedKm)}公里，轨迹已保存"
                                     }
                                 } else {
-                                    "骑行结束，本次共骑行${"%.1f".format(km)}公里，平均时速${"%.0f".format(finalAvgSpeed)}公里每小时，轨迹已保存"
+                                    "骑行结束，本次有效骑行${"%.1f".format(savedKm)}公里，平均时速${"%.0f".format(finalAvgSpeed)}公里每小时，轨迹已保存"
                                 }
                         speakIfEnabled(msg, flush = true)
                         spokeSummary = true
                     }
                 } else {
                     pendingTrackPoints.clear()
+                    repository.deleteSessionTrackPoints(_sessionStartTime)
                     _totalDistanceTraveled.value = 0.0f
                     _maxSpeedKmh.value = 0.0f
                     _sharedTrackingPath.value = emptyList()
-                    Log.d("FootprintLoc", "Tracking session discarded (user=$discard, trivialAuto=$shouldDiscardTrivialAuto)")
+                    Log.d("FootprintLoc", "Tracking session discarded (user=$discard, standby=$wasStandbyOnly, trivialAuto=$shouldDiscardTrivialAuto)")
                 }
                 if (spokeSummary) {
                     delay(3500L)
@@ -698,6 +745,171 @@ class LocationTrackingService : Service(), AMapLocationListener {
                 _activeTransportType.value == TransportType.WALK.name
     }
 
+    private fun isPureRideFilterActive(): Boolean {
+        return preferenceManager.ebikePureRideFilterEnabled &&
+                (_activeTransportType.value == TransportType.EBIKE.name ||
+                        _activeTransportType.value == TransportType.BIKE.name)
+    }
+
+    private fun startStepDetectorIfPermitted() {
+        if (!isPureRideFilterActive()) return
+        if (stepDetectorRegistered) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        ContextCompat.checkSelfPermission(
+                                this,
+                                android.Manifest.permission.ACTIVITY_RECOGNITION
+                        ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.d("FootprintLoc", "ACTIVITY_RECOGNITION not granted; step detector skipped (speed-only fallback active)")
+            return
+        }
+        try {
+            val sm = sensorManager ?: (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.also {
+                sensorManager = it
+            }
+            val stepSensor = sm?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
+            if (stepSensor != null) {
+                stepDetectorRegistered = sm.registerListener(this, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
+                Log.d("FootprintLoc", "Hardware STEP_DETECTOR registered=$stepDetectorRegistered")
+            }
+        } catch (e: Exception) {
+            Log.w("FootprintLoc", "Failed to register step detector: ${e.message}")
+        }
+    }
+
+    private fun stopStepDetector() {
+        if (!stepDetectorRegistered) return
+        try {
+            sensorManager?.unregisterListener(this)
+        } catch (_: Exception) {}
+        stepDetectorRegistered = false
+        synchronized(recentStepTimestamps) { recentStepTimestamps.clear() }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event?.sensor?.type != Sensor.TYPE_STEP_DETECTOR) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        synchronized(recentStepTimestamps) {
+            recentStepTimestamps.addLast(nowElapsed)
+            while (recentStepTimestamps.isNotEmpty() &&
+                            nowElapsed - recentStepTimestamps.first() > STEP_WINDOW_MS
+            ) {
+                recentStepTimestamps.removeFirst()
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        // No-op
+    }
+
+    private fun recentStepCount(nowElapsed: Long = SystemClock.elapsedRealtime()): Int {
+        synchronized(recentStepTimestamps) {
+            while (recentStepTimestamps.isNotEmpty() &&
+                            nowElapsed - recentStepTimestamps.first() > STEP_WINDOW_MS
+            ) {
+                recentStepTimestamps.removeFirst()
+            }
+            return recentStepTimestamps.size
+        }
+    }
+
+    private fun isUserWalkingRecently(nowElapsed: Long = SystemClock.elapsedRealtime()): Boolean {
+        return stepDetectorRegistered && recentStepCount(nowElapsed) >= WALKING_STEPS_IN_WINDOW
+    }
+
+    /**
+     * Buffers initial BLE-triggered points until genuine riding is confirmed (>= 9 km/h for 4s
+     * without walking cadence, or >= 60m net displacement). Discards silently if timeout elapses.
+     * Returns true if still in standby (caller should return early), false once riding is confirmed.
+     */
+    private fun handleStandbyConfirmation(
+            location: AMapLocation,
+            nowWall: Long,
+            nowElapsed: Long
+    ): Boolean {
+        standbyBuffer.add(location)
+        // Keep only the most recent 25s of launch points in the ring buffer
+        while (standbyBuffer.size > 2 &&
+                        nowWall - standbyBuffer.first().time > STANDBY_BUFFER_WINDOW_MS
+        ) {
+            standbyBuffer.removeAt(0)
+        }
+
+        val firstPt = standbyBuffer.first()
+        val prevPt = if (standbyBuffer.size >= 2) standbyBuffer[standbyBuffer.size - 2] else firstPt
+        val stepDist = location.distanceTo(prevPt)
+        val dtSec = ((location.time - prevPt.time).coerceAtLeast(500L)) / 1000.0
+        val segSpeed = (stepDist / dtSec).toFloat()
+        val instSpeed =
+                if (location.speed > 0.3f && location.accuracy <= 22f) location.speed else segSpeed
+
+        val netDisp = location.distanceTo(firstPt)
+        val totalSpanSec = ((location.time - firstPt.time).coerceAtLeast(1000L)) / 1000.0
+        val avgNetSpeed = (netDisp / totalSpanSec).toFloat()
+        val walking = isUserWalkingRecently(nowElapsed)
+
+        if (instSpeed >= RIDE_CONFIRM_SPEED_MS && !walking) {
+            if (_highSpeedSinceElapsedMs == 0L) {
+                _highSpeedSinceElapsedMs = nowElapsed
+            }
+        } else {
+            _highSpeedSinceElapsedMs = 0L
+        }
+
+        val speedConfirmed =
+                _highSpeedSinceElapsedMs > 0L &&
+                        (nowElapsed - _highSpeedSinceElapsedMs >= RIDE_CONFIRM_HOLD_MS)
+        val dispConfirmed =
+                netDisp >= RIDE_CONFIRM_NET_DISP_M && avgNetSpeed >= 2.2f && !walking
+
+        if (speedConfirmed || dispConfirmed) {
+            _isStandbyConfirming = false
+            _sessionStartTime = standbyBuffer.first().time.takeIf { it > 0L } ?: nowWall
+            _lastResumeTime = _sessionStartTime
+            _accumulatedDurationMs = 0L
+            _nonRidingSinceElapsedMs = 0L
+
+            // Backfill launch points from standbyBuffer so no starting meters are lost
+            var prev: AMapLocation? = null
+            var launchDist = 0f
+            for (pt in standbyBuffer) {
+                if (prev != null) {
+                    val d = pt.distanceTo(prev)
+                    if (d >= MIN_CRUISE_DISTANCE_M) {
+                        launchDist += d
+                        queueTrackPoint(pt, pt.time.takeIf { it > 0L } ?: nowWall)
+                        trackingPathBuffer.add(pt)
+                        prev = pt
+                    }
+                } else {
+                    queueTrackPoint(pt, pt.time.takeIf { it > 0L } ?: nowWall)
+                    trackingPathBuffer.add(pt)
+                    prev = pt
+                }
+            }
+            standbyBuffer.clear()
+            _lastLocation = prev ?: location
+            _lastRidingLocation = _lastLocation
+            _totalDistanceTraveled.value = launchDist
+            _sharedTrackingPath.value = trackingPathBuffer.toList()
+            _smoothedSpeedMs = instSpeed
+            _currentSpeedKmh.value = (instSpeed * 3.6f).coerceAtLeast(0f)
+
+            val label = getTransportDisplayLabel()
+            speakIfEnabled("检测到爱车起步，自动开始记录${label}骑行", flush = true)
+            Log.d("FootprintLoc", "Standby confirmed true riding! Backfilled ${trackingPathBuffer.size} pts, ${launchDist}m")
+            return true // Current point already processed in backfill
+        }
+
+        // Timeout without ever riding (e.g., walked past scooter or dining nearby) -> silent discard
+        if (nowElapsed - _standbyStartedElapsedMs >= STANDBY_TIMEOUT_MS) {
+            Log.d("FootprintLoc", "Standby confirmation timed out (${STANDBY_TIMEOUT_MS}ms) without riding -> silent stop")
+            performStopAndSave(discard = true, autoStoppedByBt = true)
+        }
+        return true
+    }
+
     override fun onLocationChanged(location: AMapLocation?) {
         if (location == null) return
         if (location.errorCode != 0) {
@@ -771,6 +983,7 @@ class LocationTrackingService : Service(), AMapLocationListener {
         val nowElapsed = SystemClock.elapsedRealtime()
         val autoPauseEnabled =
                 preferenceManager.ebikeAutoPauseEnabled && isStrictAccuracyMode()
+        val pureRideActive = isPureRideFilterActive()
 
         // Capture first readable start address
         if (_startAddress.isEmpty()) {
@@ -781,6 +994,13 @@ class LocationTrackingService : Service(), AMapLocationListener {
                         .edit()
                         .putString("start_address", candidateAddr)
                         .apply()
+            }
+        }
+
+        // Layer 1: Standby buffer confirmation for auto-triggered BLE starts
+        if (_isStandbyConfirming) {
+            if (handleStandbyConfirmation(clonedLocation, now, nowElapsed)) {
+                return
             }
         }
 
@@ -827,12 +1047,43 @@ class LocationTrackingService : Service(), AMapLocationListener {
                 return
             }
 
+            // Layer 2: Walking / shopping / dining interception (even if e-bike BT stays connected)
+            val isWalkingNow = pureRideActive &&
+                    rawSpeedMs < WALK_INTERCEPT_MAX_SPEED_MS &&
+                    isUserWalkingRecently(nowElapsed)
+
+            if (pureRideActive) {
+                val isGenuineRidingNow = rawSpeedMs >= RIDE_CONFIRM_SPEED_MS && !isWalkingNow
+                if (isGenuineRidingNow) {
+                    _nonRidingSinceElapsedMs = 0L
+                    _lastRidingLocation = clonedLocation
+                } else {
+                    if (_nonRidingSinceElapsedMs == 0L) {
+                        _nonRidingSinceElapsedMs = nowElapsed
+                    }
+                    val nonRidingMs = nowElapsed - _nonRidingSinceElapsedMs
+                    val walkedAwayDist = _lastRidingLocation?.let { clonedLocation.distanceTo(it) } ?: 0f
+                    val hasRecordedRide = _totalDistanceTraveled.value >= 120.0f
+                    if (hasRecordedRide &&
+                                    (nonRidingMs >= NON_RIDING_AUTO_STOP_MS ||
+                                            (isWalkingNow && walkedAwayDist >= WALK_AWAY_AUTO_STOP_DIST_M))
+                    ) {
+                        Log.d(
+                                "FootprintLoc",
+                                "Detected parked/shopping/dining (nonRiding=${nonRidingMs}ms, walkedAway=${walkedAwayDist}m, walking=$isWalkingNow) -> auto-stopping ride"
+                        )
+                        performStopAndSave(discard = false, autoStoppedByBt = true)
+                        return
+                    }
+                }
+            }
+
             // Handle red-light auto-pause state machine
             if (autoPauseEnabled) {
                 handleAutoPauseState(
                         location = clonedLocation,
-                        rawSpeedMs = rawSpeedMs,
-                        distanceFromLast = distance,
+                        rawSpeedMs = if (isWalkingNow) 0f else rawSpeedMs,
+                        distanceFromLast = if (isWalkingNow) 0f else distance,
                         nowWallMs = now,
                         nowElapsedMs = nowElapsed
                 )
@@ -848,7 +1099,7 @@ class LocationTrackingService : Service(), AMapLocationListener {
                         max(2.8f, min(location.accuracy * 0.45f, 8.0f))
                     }
 
-            if (_sharedIsAutoPaused.value) {
+            if (_sharedIsAutoPaused.value || isWalkingNow) {
                 _smoothedSpeedMs = 0f
                 _currentSpeedKmh.value = 0f
                 updateAdaptiveTrackingProfile(0f, false)
@@ -1437,31 +1688,94 @@ class LocationTrackingService : Service(), AMapLocationListener {
             maxSpeedKmh: Double,
             transportName: String,
             startAddress: String
-    ) {
+    ): Double? {
         val endTime = System.currentTimeMillis()
         val sessionPoints = repository.getTrackPointsBySessionId(_sessionStartTime)
-        val points =
+        val rawPoints =
                 if (sessionPoints.isNotEmpty()) sessionPoints
                 else repository.getTrackPointsOnce(_sessionStartTime, endTime)
 
-        if (points.size >= 2) {
-            val totalDistanceM =
-                    if (trackedDistanceMeters > 1.0) trackedDistanceMeters
-                    else calculateTotalDistance(points)
+        val transport =
+                try {
+                    TransportType.valueOf(transportName)
+                } catch (_: Exception) {
+                    TransportType.EBIKE
+                }
+
+        val enforcePureRide =
+                preferenceManager.ebikePureRideFilterEnabled &&
+                        (transport == TransportType.EBIKE || transport == TransportType.BIKE)
+
+        var finalPoints = rawPoints
+        var totalDistanceM =
+                if (trackedDistanceMeters > 1.0) trackedDistanceMeters
+                else calculateTotalDistance(rawPoints)
+        var effectiveMaxSpeedKmh = maxSpeedKmh
+
+        if (enforcePureRide) {
+            val samples =
+                    rawPoints.map {
+                        RideTrackCleaner.TrackSample(
+                                latitude = it.latitude,
+                                longitude = it.longitude,
+                                timestamp = it.timestamp,
+                                speedMs = it.speed,
+                                accuracy = it.accuracy,
+                                altitude = it.altitude,
+                                adcode = it.adcode
+                        )
+                    }
+            val cleaned = RideTrackCleaner.cleanAndEvaluate(samples, enforceRideValidation = true)
+            if (!cleaned.isValidRide) {
+                Log.d(
+                        "FootprintLoc",
+                        "RideTrackCleaner rejected non-riding session: reason=${cleaned.rejectionReason}, rawPts=${rawPoints.size}"
+                )
+                repository.deleteSessionTrackPoints(_sessionStartTime)
+                _totalDistanceTraveled.value = 0.0f
+                _maxSpeedKmh.value = 0.0f
+                _sharedTrackingPath.value = emptyList()
+                return null
+            }
+
+            val cleanedEntities =
+                    cleaned.points.map {
+                        com.footprint.data.local.TrackPointEntity(
+                                latitude = it.latitude,
+                                longitude = it.longitude,
+                                timestamp = it.timestamp,
+                                speed = it.speedMs,
+                                accuracy = it.accuracy,
+                                altitude = it.altitude,
+                                adcode = it.adcode,
+                                sessionId = _sessionStartTime
+                        )
+                    }
+            repository.replaceSessionTrackPoints(_sessionStartTime, cleanedEntities)
+            finalPoints = cleanedEntities
+            totalDistanceM = cleaned.totalDistanceMeters
+            effectiveMaxSpeedKmh = maxOf(cleaned.peakRidingSpeedKmh, minOf(maxSpeedKmh, 75.0))
+            Log.d(
+                    "FootprintLoc",
+                    "RideTrackCleaner purified session: ${rawPoints.size}->${cleanedEntities.size} pts (headTrim=${cleaned.trimmedHeadCount}, tailTrim=${cleaned.trimmedTailCount}), dist=${"%.1f".format(totalDistanceM)}m"
+            )
+        }
+
+        if (finalPoints.size >= 2) {
             val distanceKm = totalDistanceM / 1000.0
-            val durationSec = (durationMs / 1000L).coerceAtLeast(1L)
+            val cleanedDurationMs =
+                    if (enforcePureRide && finalPoints.last().timestamp > finalPoints.first().timestamp) {
+                        minOf(durationMs, finalPoints.last().timestamp - finalPoints.first().timestamp)
+                                .coerceAtLeast(1000L)
+                    } else {
+                        durationMs.coerceAtLeast(1000L)
+                    }
+            val durationSec = (cleanedDurationMs / 1000L).coerceAtLeast(1L)
             val avgSpeed =
                     if (durationSec >= 3L) {
                         distanceKm / (durationSec / 3600.0)
                     } else 0.0
-            val peakSpeed = maxOf(maxSpeedKmh, avgSpeed)
-
-            val transport =
-                    try {
-                        TransportType.valueOf(transportName)
-                    } catch (_: Exception) {
-                        TransportType.EBIKE
-                    }
+            val peakSpeed = maxOf(effectiveMaxSpeedKmh, avgSpeed)
 
             val carbonSaved =
                     when (transport) {
@@ -1490,9 +1804,9 @@ class LocationTrackingService : Service(), AMapLocationListener {
                     } else ""
             val detailSummary =
                     "${routeLine}本次${transport.label}里程 ${"%.2f".format(distanceKm)} km，" +
-                            "骑行耗时 ${formatDuration(durationMs)}，" +
+                            "骑行耗时 ${formatDuration(cleanedDurationMs)}，" +
                             "平均时速 ${"%.1f".format(avgSpeed)} km/h，" +
-                            "最高时速 ${"%.1f".format(peakSpeed)} km/h（共 ${points.size} 个轨迹点）。"
+                            "最高时速 ${"%.1f".format(peakSpeed)} km/h（共 ${finalPoints.size} 个有效轨迹点）。"
 
             val tags =
                     when (transport) {
@@ -1513,14 +1827,14 @@ class LocationTrackingService : Service(), AMapLocationListener {
                             photos = emptyList(),
                             energyLevel = 6,
                             happenedOn = today,
-                            latitude = lastLocation?.latitude ?: points.last().latitude,
-                            longitude = lastLocation?.longitude ?: points.last().longitude,
-                            altitude = lastLocation?.altitude ?: points.last().altitude,
+                            latitude = finalPoints.last().latitude,
+                            longitude = finalPoints.last().longitude,
+                            altitude = finalPoints.last().altitude,
                             weather = null,
                             temperature = null,
                             transportType = transport,
                             carbonSavedKg = carbonSaved,
-                            adcode = lastLocation?.adCode ?: points.last().adcode,
+                            adcode = lastLocation?.adCode ?: finalPoints.last().adcode,
                             icon = iconName,
                             sessionId = _sessionStartTime,
                             durationSec = durationSec,
@@ -1536,16 +1850,19 @@ class LocationTrackingService : Service(), AMapLocationListener {
 
             Log.d(
                     "FootprintLoc",
-                    "Tracking session saved: ${entry.title}, ${entry.distanceKm} km, avg=${avgSpeed} km/h, points=${points.size}"
+                    "Tracking session saved: ${entry.title}, ${entry.distanceKm} km, avg=${avgSpeed} km/h, points=${finalPoints.size}"
             )
             _totalDistanceTraveled.value = 0.0f
             _maxSpeedKmh.value = 0.0f
             _sharedTrackingPath.value = emptyList()
+            return distanceKm
         } else {
-            Log.d("FootprintLoc", "Track too short, not saving (points: ${points.size})")
+            Log.d("FootprintLoc", "Track too short, not saving (points: ${finalPoints.size})")
+            repository.deleteSessionTrackPoints(_sessionStartTime)
             _totalDistanceTraveled.value = 0.0f
             _maxSpeedKmh.value = 0.0f
             _sharedTrackingPath.value = emptyList()
+            return null
         }
     }
 
@@ -1576,6 +1893,7 @@ class LocationTrackingService : Service(), AMapLocationListener {
     override fun onDestroy() {
         _btAutoStopJob?.cancel()
         stopBleWatchdog()
+        stopStepDetector()
         if (_sharedIsTracking.value && !_sharedIsPaused.value) {
             persistTrackingSnapshot(forceDistance = true)
             scheduleRestartAlarm()

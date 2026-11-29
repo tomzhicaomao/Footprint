@@ -298,6 +298,7 @@ class MainActivity : FlutterActivity() {
                                             "lastChargeTime" to prefs.ebikeLastChargeTime,
                                             "autoPauseEnabled" to prefs.ebikeAutoPauseEnabled,
                                             "keepScreenOn" to prefs.ebikeKeepScreenOn,
+                                            "pureRideFilterEnabled" to prefs.ebikePureRideFilterEnabled,
                                             "defaultTransport" to prefs.defaultTrackingTransport,
                                             "bluetoothAutoTrackEnabled" to prefs.bluetoothAutoTrackEnabled,
                                             "bluetoothAutoStopEnabled" to prefs.bluetoothAutoStopEnabled,
@@ -321,6 +322,7 @@ class MainActivity : FlutterActivity() {
                             (args?.get("sinceChargeKm") as? Number)?.let { prefs.ebikeSinceChargeKm = it.toFloat() }
                             (args?.get("autoPauseEnabled") as? Boolean)?.let { prefs.ebikeAutoPauseEnabled = it }
                             (args?.get("keepScreenOn") as? Boolean)?.let { prefs.ebikeKeepScreenOn = it }
+                            (args?.get("pureRideFilterEnabled") as? Boolean)?.let { prefs.ebikePureRideFilterEnabled = it }
                             (args?.get("defaultTransport") as? String)?.let { prefs.defaultTrackingTransport = it }
                             (args?.get("bluetoothAutoTrackEnabled") as? Boolean)?.let { prefs.bluetoothAutoTrackEnabled = it }
                             (args?.get("bluetoothAutoStopEnabled") as? Boolean)?.let { prefs.bluetoothAutoStopEnabled = it }

@@ -12,6 +12,7 @@ class EbikeConfig {
   final int lastChargeTime;
   final bool autoPauseEnabled;
   final bool keepScreenOn;
+  final bool pureRideFilterEnabled;
   final String defaultTransport;
   final bool bluetoothAutoTrackEnabled;
   final bool bluetoothAutoStopEnabled;
@@ -31,6 +32,7 @@ class EbikeConfig {
     this.lastChargeTime = 0,
     this.autoPauseEnabled = true,
     this.keepScreenOn = true,
+    this.pureRideFilterEnabled = true,
     this.defaultTransport = 'EBIKE',
     this.bluetoothAutoTrackEnabled = false,
     this.bluetoothAutoStopEnabled = true,
@@ -57,6 +59,7 @@ class EbikeConfig {
       lastChargeTime: (json['lastChargeTime'] as num?)?.toInt() ?? 0,
       autoPauseEnabled: json['autoPauseEnabled'] as bool? ?? true,
       keepScreenOn: json['keepScreenOn'] as bool? ?? true,
+      pureRideFilterEnabled: json['pureRideFilterEnabled'] as bool? ?? true,
       defaultTransport: (json['defaultTransport'] as String?) ?? 'EBIKE',
       bluetoothAutoTrackEnabled:
           json['bluetoothAutoTrackEnabled'] as bool? ?? false,
@@ -98,6 +101,7 @@ class EbikeConfig {
     int? lastChargeTime,
     bool? autoPauseEnabled,
     bool? keepScreenOn,
+    bool? pureRideFilterEnabled,
     String? defaultTransport,
     bool? bluetoothAutoTrackEnabled,
     bool? bluetoothAutoStopEnabled,
@@ -117,6 +121,8 @@ class EbikeConfig {
       lastChargeTime: lastChargeTime ?? this.lastChargeTime,
       autoPauseEnabled: autoPauseEnabled ?? this.autoPauseEnabled,
       keepScreenOn: keepScreenOn ?? this.keepScreenOn,
+      pureRideFilterEnabled:
+          pureRideFilterEnabled ?? this.pureRideFilterEnabled,
       defaultTransport: defaultTransport ?? this.defaultTransport,
       bluetoothAutoTrackEnabled:
           bluetoothAutoTrackEnabled ?? this.bluetoothAutoTrackEnabled,
@@ -628,6 +634,7 @@ Future<EbikeConfig?> showEbikeConfigSheet(
   double sinceCharge = current.sinceChargeKm;
   bool autoPause = current.autoPauseEnabled;
   bool keepScreenOn = current.keepScreenOn;
+  bool pureRideFilter = current.pureRideFilterEnabled;
   bool btAutoTrack = current.bluetoothAutoTrackEnabled;
   bool btAutoStop = current.bluetoothAutoStopEnabled;
   String btAddress = current.bluetoothDeviceAddress;
@@ -1033,6 +1040,20 @@ Future<EbikeConfig?> showEbikeConfigSheet(
 
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
+                        title: const Text('智能过滤走路/逛店（仅录真骑行）'),
+                        subtitle: const Text('结合计步与速度过滤买东西、吃饭、走路轨迹，并按净骑行重算里程'),
+                        value: pureRideFilter,
+                        onChanged: (v) async {
+                          setModalState(() => pureRideFilter = v);
+                          if (v) {
+                            try {
+                              await Permission.activityRecognition.request();
+                            } catch (_) {}
+                          }
+                        },
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
                         title: const Text('红绿灯自动暂停计时'),
                         subtitle: const Text('车速低于 1.8 km/h 持续 8 秒自动暂停，起步自动恢复'),
                         value: autoPause,
@@ -1061,6 +1082,7 @@ Future<EbikeConfig?> showEbikeConfigSheet(
                                 sinceChargeKm: sinceCharge,
                                 autoPauseEnabled: autoPause,
                                 keepScreenOn: keepScreenOn,
+                                pureRideFilterEnabled: pureRideFilter,
                                 bluetoothAutoTrackEnabled: btAutoTrack && btAddress.isNotEmpty,
                                 bluetoothAutoStopEnabled: btAutoStop,
                                 bluetoothDeviceAddress: btAddress,

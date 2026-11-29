@@ -28,6 +28,9 @@ interface TrackPointDao {
         @Query("DELETE FROM track_points WHERE timestamp < :timestamp")
         suspend fun deleteOlderThan(timestamp: Long)
 
+        @Query("DELETE FROM track_points WHERE sessionId = :sessionId")
+        suspend fun deleteBySessionId(sessionId: Long)
+
         @Query("SELECT * FROM track_points") suspend fun getAll(): List<TrackPointEntity>
 
         @Query("SELECT COUNT(*) FROM track_points WHERE timestamp BETWEEN :start AND :end")
